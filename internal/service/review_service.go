@@ -63,9 +63,11 @@ func (r *ReviewService) Submit(ctx context.Context, actor model.User, taskID str
 	// (task, from) 槽位会被占用，导致重试被 ErrAlreadyReviewed 拒绝，而信用分
 	// 实际并未变化——卡在不可重试的半成功状态。这里删除刚创建的评价记录以
 	// 释放槽位并回滚评分副作用，使整体可安全重试。信用写入本身失败，无需冲销。
+	// 回滚用脱离请求取消的语境：若失败正由请求取消引起，同 ctx 的删除也会被
+	// ctx.Err() 拦截，槽位无法释放，重试被 ErrAlreadyReviewed 拒绝而死锁。
 	delta := model.CreditDeltaForScore(in.Score)
 	if _, err := r.credit.Apply(ctx, created.ToUserID, delta, model.CreditReviewReceived, created.ID, "收到评价"); err != nil {
-		_ = r.store.DeleteReview(ctx, created.ID)
+		_ = r.store.DeleteReview(context.WithoutCancel(ctx), created.ID)
 		return model.Review{}, err
 	}
 	r.notify.Push(ctx, created.ToUserID, model.NotifyReviewed, "收到新评价", actor.DisplayName+" 给你打了 "+itoa(in.Score)+" 星", created.ID, "review")

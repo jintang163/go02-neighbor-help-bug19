@@ -137,7 +137,8 @@ func (p *PostService) Cancel(ctx context.Context, actor model.User, id string, r
 	// 先改帖子为 cancelled 并落库，再作废其下待处理报名。任一报名状态持久化失败时，
 	// 必须把已落库为 rejected 的报名连同帖子一并按原值回滚，使帖子和报名保持一致且可
 	// 安全重试；否则帖子虽回滚为 open，但先处理的报名仍停留在 rejected，同一帖子下
-	// 部分报名 pending、部分 rejected，状态分裂且无法重试。
+	// 部分报名 pending、部分 rejected，状态分裂且无法重试。回滚写回用脱离请求取消的
+	// 语境，避免请求取消导致回滚静默失败、留下 rejected 报名与原状态帖子的分裂。
 	prevStatus := post.Status
 	prevReason := post.ClosedReason
 	post.Status = model.PostCancelled
@@ -148,13 +149,14 @@ func (p *PostService) Cancel(ctx context.Context, actor model.User, id string, r
 	}
 	var rejected []model.Application
 	rollback := func() {
+		rbCtx := context.WithoutCancel(ctx)
 		for i := range rejected {
 			rejected[i].Status = model.AppPending
-			_, _ = p.store.UpdateApplication(ctx, rejected[i])
+			_, _ = p.store.UpdateApplication(rbCtx, rejected[i])
 		}
 		post.Status = prevStatus
 		post.ClosedReason = prevReason
-		_, _ = p.store.UpdatePost(ctx, post)
+		_, _ = p.store.UpdatePost(rbCtx, post)
 	}
 	apps, err := p.store.ListApplicationsByPost(ctx, post.ID)
 	if err != nil {
@@ -231,7 +233,8 @@ func (p *PostService) ForceClose(ctx context.Context, actor model.User, id, reas
 	// 先改帖子为 closed 并落库，再作废其下待处理报名。任一报名状态持久化失败时，
 	// 必须把已落库为 rejected 的报名连同帖子一并按原值回滚，使帖子和报名保持一致且
 	// 可安全重试；否则帖子虽回滚为原状态，但先处理的报名仍停留在 rejected，申请人
-	// 仍可撤回这条报名，导致关闭后的关联流程仍可操作。
+	// 仍可撤回这条报名，导致关闭后的关联流程仍可操作。回滚写回用脱离请求取消的
+	// 语境，避免请求取消导致回滚静默失败、留下 rejected 报名与原状态帖子的分裂。
 	prevStatus := post.Status
 	prevReason := post.ClosedReason
 	post.Status = model.PostClosed
@@ -242,13 +245,14 @@ func (p *PostService) ForceClose(ctx context.Context, actor model.User, id, reas
 	}
 	var rejected []model.Application
 	rollback := func() {
+		rbCtx := context.WithoutCancel(ctx)
 		for i := range rejected {
 			rejected[i].Status = model.AppPending
-			_, _ = p.store.UpdateApplication(ctx, rejected[i])
+			_, _ = p.store.UpdateApplication(rbCtx, rejected[i])
 		}
 		post.Status = prevStatus
 		post.ClosedReason = prevReason
-		_, _ = p.store.UpdatePost(ctx, post)
+		_, _ = p.store.UpdatePost(rbCtx, post)
 	}
 	apps, err := p.store.ListApplicationsByPost(ctx, post.ID)
 	if err != nil {

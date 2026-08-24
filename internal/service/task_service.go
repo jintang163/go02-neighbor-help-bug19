@@ -84,8 +84,10 @@ func (t *TaskService) MarkComplete(ctx context.Context, actor model.User, id str
 	if err := t.syncPostStatus(ctx, updated, model.PostPendingConfirm); err != nil {
 		// 帖子状态持久化失败：把任务回退回 in_progress，使任务与帖子保持一致且可重试。
 		// 否则任务停留在 pending_confirm 而帖子仍是 in_progress，再次标记会被状态校验拒绝，死锁。
+		// 回退写回必须脱离请求的取消语境：若失败正由请求取消引起，同一 ctx 的回写也会被
+		// ctx.Err() 拦截，任务将卡在 pending_confirm 与 in_progress 帖子之间，无法重试。
 		task.Status = model.TaskInProgress
-		_, _ = t.store.UpdateTask(ctx, task)
+		_, _ = t.store.UpdateTask(context.WithoutCancel(ctx), task)
 		return model.TaskView{}, err
 	}
 	t.notify.Push(ctx, task.RequesterID, model.NotifyTaskCompleted, "帮助方已标记完成", "请确认本次互助是否完成。", task.ID, "task")
@@ -109,11 +111,15 @@ func (t *TaskService) ConfirmComplete(ctx context.Context, actor model.User, id 
 
 	// 先写入两笔信用分（最易失败的一步），都成功后再提交任务/帖子终态。
 	// 任一步失败时按反序冲销已落账的信用分，使任务维持 pending_confirm，保证可安全重试。
+	// 冲销写回必须脱离请求的取消语境：若失败正由请求取消引起，同 ctx 下的冲销也会被
+	// ctx.Err() 拦截而静默失败，导致帮助方信用多出 2 分、求助方未变动的单边状态，
+	// 重试时会被再次加计。用 context.WithoutCancel 让补偿写回不受请求取消影响。
+	rollbackCtx := context.WithoutCancel(ctx)
 	undoHelper := func() {
-		_, _ = t.credit.Apply(ctx, task.HelperID, -2, model.CreditCompleteHelper, task.ID, "完成帮助（回滚）")
+		_, _ = t.credit.Apply(rollbackCtx, task.HelperID, -2, model.CreditCompleteHelper, task.ID, "完成帮助（回滚）")
 	}
 	undoBoth := func() {
-		_, _ = t.credit.Apply(ctx, task.RequesterID, -1, model.CreditCompleteRequester, task.ID, "完成求助（回滚）")
+		_, _ = t.credit.Apply(rollbackCtx, task.RequesterID, -1, model.CreditCompleteRequester, task.ID, "完成求助（回滚）")
 		undoHelper()
 	}
 
@@ -137,7 +143,7 @@ func (t *TaskService) ConfirmComplete(ctx context.Context, actor model.User, id 
 		undoBoth()
 		task.Status = model.TaskPendingConfirm
 		task.CompleteAt = nil
-		_, _ = t.store.UpdateTask(ctx, task)
+		_, _ = t.store.UpdateTask(context.WithoutCancel(ctx), task)
 		return model.TaskView{}, err
 	}
 	t.bumpCounts(ctx, task)
@@ -188,9 +194,11 @@ func (t *TaskService) Cancel(ctx context.Context, actor model.User, id string, i
 	// 先写入开始后取消的信用处罚（最易失败的一步），成功后再提交任务/帖子终态。
 	// 任一步后续失败时按反序冲销已落账的信用分，使任务维持原状态且可安全重试；
 	// 否则任务/帖子已变 cancelled 终态而信用分未扣，再次取消会被上面的终态校验
-	// 拒绝，处罚永远无法补记。
+	// 拒绝，处罚永远无法补记。冲销写回同样用 context.WithoutCancel 脱离请求取消语境，
+	// 避免请求取消导致冲销静默失败、留下未补记的处罚与状态分裂。
+	rollbackCtx := context.WithoutCancel(ctx)
 	undoDeduct := func() {
-		_, _ = t.credit.Apply(ctx, actor.ID, 3, model.CreditCancelAfterStart, task.ID, "开始后取消（回滚）")
+		_, _ = t.credit.Apply(rollbackCtx, actor.ID, 3, model.CreditCancelAfterStart, task.ID, "开始后取消（回滚）")
 	}
 	if deduct {
 		if _, err := t.credit.Apply(ctx, actor.ID, -3, model.CreditCancelAfterStart, task.ID, "开始后取消"); err != nil {
@@ -217,7 +225,7 @@ func (t *TaskService) Cancel(ctx context.Context, actor model.User, id string, i
 		task.Status = prevStatus
 		task.CancelReason = prevReason
 		task.CancelledBy = prevCancelledBy
-		_, _ = t.store.UpdateTask(ctx, task)
+		_, _ = t.store.UpdateTask(rollbackCtx, task)
 		return model.TaskView{}, err
 	}
 	other := task.Counterpart(actor.ID)

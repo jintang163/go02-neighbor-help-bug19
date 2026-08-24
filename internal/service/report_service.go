@@ -135,7 +135,8 @@ func (r *ReportService) applyAccept(ctx context.Context, _ model.User, rep model
 			u.Status = model.UserFrozen
 			if _, err := r.store.UpdateUser(ctx, u); err != nil {
 				// 冻结失败：冲销已扣减的信用分，使举报、用户与会话保持一致且可重试。
-				_, _ = r.credit.Apply(ctx, u.ID, 10, model.CreditReportAccepted, rep.ID, "举报成立（回滚）")
+				// 冲销用脱离请求取消的语境，避免请求取消导致冲销静默失败、留下未补扣的单边信用。
+				_, _ = r.credit.Apply(context.WithoutCancel(ctx), u.ID, 10, model.CreditReportAccepted, rep.ID, "举报成立（回滚）")
 				return err
 			}
 			r.sessions.InvalidateByUser(u.ID)
@@ -158,7 +159,8 @@ func (r *ReportService) applyAccept(ctx context.Context, _ model.User, rep model
 			post.ClosedReason = "report accepted"
 			if _, err := r.store.UpdatePost(ctx, post); err != nil {
 				// 帖子关闭失败：冲销已扣减的信用分，使举报维持 pending 且帖子保持原状态，可安全重试。
-				_, _ = r.credit.Apply(ctx, post.AuthorID, 10, model.CreditReportAccepted, rep.ID, "帖子举报成立（回滚）")
+				// 冲销用脱离请求取消的语境，避免请求取消导致冲销静默失败、留下未补扣的单边信用。
+				_, _ = r.credit.Apply(context.WithoutCancel(ctx), post.AuthorID, 10, model.CreditReportAccepted, rep.ID, "帖子举报成立（回滚）")
 				return err
 			}
 		}

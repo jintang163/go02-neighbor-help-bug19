@@ -128,6 +128,33 @@ func (s *failSecondCreditStore) ApplyCredit(ctx context.Context, userID string, 
 	return s.Store.ApplyCredit(ctx, userID, delta, reason, relatedID, note)
 }
 
+// cancelOnSecondCreditStore 让第二次 ApplyCredit（求助方信用写入）在落库前
+// 取消请求 ctx，精确复现“帮助方信用已加、求助方尚未写入时请求被取消”的场景：
+// 第二次 ApplyCredit 因 ctx.Err() 返回 context.Canceled，而第一次（帮助方 +2）
+// 已经落账。用来验证冲销写回脱离请求取消语境后能把帮助方信用回退到原值，
+// 不留下单边信用，且后续可安全重试。
+type cancelOnSecondCreditStore struct {
+	store.Store
+	mu     sync.Mutex
+	calls  int
+	cancel context.CancelFunc
+}
+
+func (s *cancelOnSecondCreditStore) ApplyCredit(ctx context.Context, userID string, delta int, reason model.CreditReason, relatedID, note string) (model.User, model.CreditLog, error) {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+	if call == 2 {
+		s.cancel()
+		if err := ctx.Err(); err != nil {
+			return model.User{}, model.CreditLog{}, err
+		}
+		return model.User{}, model.CreditLog{}, context.Canceled
+	}
+	return s.Store.ApplyCredit(ctx, userID, delta, reason, relatedID, note)
+}
+
 func newSynchronizedTaskStore(base store.Store) *synchronizedTaskStore {
 	return &synchronizedTaskStore{Store: base, allIn: make(chan struct{})}
 }
@@ -503,6 +530,69 @@ func TestConfirmCompleteHelperCreditFailureKeepsWorkflowRetryable(t *testing.T) 
 	bobAfter, _ := mem.GetUserByID(ctx, bob.ID)
 	if storedTask.Status != model.TaskPendingConfirm || storedPost.Status != model.PostPendingConfirm || aliceAfter.CreditScore != aliceBefore.CreditScore || bobAfter.CreditScore != bobBefore.CreditScore {
 		t.Fatalf("helper-credit failure left partial state: task=%s post=%s requester_credit=%d->%d helper_credit=%d->%d error=%v", storedTask.Status, storedPost.Status, aliceBefore.CreditScore, aliceAfter.CreditScore, bobBefore.CreditScore, bobAfter.CreditScore, completionErr)
+	}
+}
+
+func TestConfirmCompleteCancelBetweenCreditsRollsBackHelper(t *testing.T) {
+	ctx, setupServices, mem := setup(t)
+	alice := mustUser(t, ctx, setupServices, "alice")
+	bob := mustUser(t, ctx, setupServices, "bob")
+	post, err := setupServices.Post.Create(ctx, alice, model.PostInput{
+		Type: model.PostRequest, Category: model.CategoryDelivery, Urgency: model.UrgencyNormal,
+		Title: "确认完成中途取消", Content: "帮助方已加信用后请求取消不能留下单边信用", Publish: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := setupServices.Match.Apply(ctx, bob, post.ID, model.ApplyInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := setupServices.Match.Accept(ctx, alice, app.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = setupServices.Task.ConfirmStart(ctx, alice, task.ID)
+	_, _ = setupServices.Task.ConfirmStart(ctx, bob, task.ID)
+	_, _ = setupServices.Task.MarkComplete(ctx, bob, task.ID)
+
+	aliceBefore, _ := mem.GetUserByID(ctx, alice.ID)
+	bobBefore, _ := mem.GetUserByID(ctx, bob.ID)
+
+	// 第二次 ApplyCredit（求助方信用写入）在落库前取消请求 ctx，精确复现
+	// “帮助方信用已加 2、求助方尚未写入时请求被取消”的窗口。
+	cancelCtx, cancel := context.WithCancel(ctx)
+	failing := &cancelOnSecondCreditStore{Store: mem, cancel: cancel}
+	failingServices := service.NewServices(failing, auth.NewPasswordHasher(), auth.NewSessionManager(time.Hour), nil, 10)
+	_, completionErr := failingServices.Task.ConfirmComplete(cancelCtx, alice, task.ID)
+	cancel()
+	if !errors.Is(completionErr, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", completionErr)
+	}
+
+	storedTask, _ := mem.GetTask(ctx, task.ID)
+	storedPost, _ := mem.GetPost(ctx, post.ID)
+	aliceAfter, _ := mem.GetUserByID(ctx, alice.ID)
+	bobAfter, _ := mem.GetUserByID(ctx, bob.ID)
+	if storedTask.Status != model.TaskPendingConfirm || storedPost.Status != model.PostPendingConfirm || aliceAfter.CreditScore != aliceBefore.CreditScore || bobAfter.CreditScore != bobBefore.CreditScore {
+		t.Fatalf("cancel between credits left one-sided credit: task=%s post=%s requester_credit=%d->%d helper_credit=%d->%d error=%v", storedTask.Status, storedPost.Status, aliceBefore.CreditScore, aliceAfter.CreditScore, bobBefore.CreditScore, bobAfter.CreditScore, completionErr)
+	}
+
+	// 恢复后重试应能顺利完成，且帮助方只加一次 2 分。
+	retry, err := setupServices.Task.ConfirmComplete(ctx, alice, task.ID)
+	if err != nil {
+		t.Fatalf("retry confirm complete failed: %v", err)
+	}
+	if retry.Status != model.TaskCompleted {
+		t.Fatalf("retry want completed, got %s", retry.Status)
+	}
+	bobFinal, _ := setupServices.User.GetByID(ctx, bob.ID)
+	aliceFinal, _ := setupServices.User.GetByID(ctx, alice.ID)
+	if bobFinal.CreditScore != bobBefore.CreditScore+2 {
+		t.Fatalf("retry helper credit want %d, got %d", bobBefore.CreditScore+2, bobFinal.CreditScore)
+	}
+	if aliceFinal.CreditScore != aliceBefore.CreditScore+1 {
+		t.Fatalf("retry requester credit want %d, got %d", aliceBefore.CreditScore+1, aliceFinal.CreditScore)
 	}
 }
 
